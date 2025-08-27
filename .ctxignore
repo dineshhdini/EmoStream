@@ -1,0 +1,32 @@
+# --- Self-ignore ---
+# Ignore the Contextify tool's own files
+ctx.py
+.ctxignore
+prompt_context.txt
+
+# --- Common Ignores ---
+# Version control folders
+.git/
+.svn/
+
+# Language-specific dependency folders
+node_modules/
+venv/
+__pycache__/
+
+# Build and distribution artifacts
+/build/
+/dist/
+/bin/
+
+# IDE and OS-specific files
+.vscode/
+.idea/
+*.pyc
+*.swo
+.DS_Store
+Thumbs.db
+
+# Log and temporary files
+*.log
+*.tmp

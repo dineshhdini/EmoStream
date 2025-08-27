@@ -1,0 +1,812 @@
+## Project Structure
+
+RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/
+|-- app.py
+|-- client.py
+|-- client_recieve.py
+|-- client_send.py
+|-- cluster_publisher.py
+|-- create_topic.sh
+|-- main_publisher.py
+|-- README.md
+|-- start_kafka.sh
+|-- subscriber1.py
+\-- subscriber2.py
+
+
+---
+## File Contents
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/app.py
+---
+from flask import Flask, request, jsonify
+from kafka import KafkaProducer
+import json
+from datetime import datetime
+
+app = Flask(__name__)
+
+KAFKA_BROKER = "localhost:9092"
+TOPIC = "emoji-topic"
+
+producer = KafkaProducer(
+    bootstrap_servers=KAFKA_BROKER,
+    value_serializer=lambda v: json.dumps(v).encode('utf-8'),
+    linger_ms=500
+)
+
+@app.route('/send-emoji', methods=['POST'])
+def send_emoji():
+    try:
+        data = request.json
+        user_id = data.get("user_id")
+        emoji_type = data.get("emoji_type")
+        timestamp = data.get("timestamp")
+
+        if not user_id or not emoji_type or not timestamp:
+            return jsonify({"error": "Invalid input, ensure user_id, emoji_type, and timestamp are provided."}), 400
+
+        try:
+            timestamp = datetime.fromisoformat(timestamp).isoformat()
+        except ValueError:
+            return jsonify({"error": "Invalid timestamp format. Use ISO 8601 format."}), 400
+
+        message = {
+            "user_id": user_id,
+            "emoji": emoji_type,
+            "timestamp": timestamp
+        }
+
+        producer.send(TOPIC, value=message)
+
+        return jsonify({"status": "success", "message": "Emoji sent to Kafka"}), 200
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/client.py
+---
+from flask import Flask, request, jsonify
+import requests
+import random
+from datetime import datetime
+import time
+import threading
+import logging
+import os
+
+app = Flask(__name__)
+
+SUBSCRIBERS = [
+    {"url": "http://localhost:7001/status", "register_url": "http://localhost:7001/register"},
+    {"url": "http://localhost:7011/status", "register_url": "http://localhost:7011/register"},
+    {"url": "http://localhost:7021/status", "register_url": "http://localhost:7021/register"},
+    {"url": "http://localhost:7002/status", "register_url": "http://localhost:7002/register"},
+    {"url": "http://localhost:7012/status", "register_url": "http://localhost:7012/register"},
+    {"url": "http://localhost:7022/status", "register_url": "http://localhost:7022/register"},
+]  # Add more subscribers as needed
+
+PORT = int(os.getenv("PORT", 8001))  # Client's port
+CLIENT_URL = f"http://localhost:{PORT}"  # Client URL
+current_subscriber = None
+
+# Suppress Flask logs
+log = logging.getLogger("werkzeug")
+log.setLevel(logging.ERROR)
+
+EMOJIS = ["😊", "😂", "❤️", "🔥", "🎉"]  # Emojis to simulate
+SEND_EMOJI_URL = "http://localhost:5000/send-emoji"  # Endpoint for sending emojis
+
+
+@app.route("/", methods=["POST"])
+def receive_emoji():
+    """
+    Endpoint to receive emoji data from the subscriber.
+    """
+    data = request.json
+    if not data:
+        return jsonify({"error": "Invalid data"}), 400
+
+    emoji = data.get("emoji")
+    count = data.get("count")
+    if emoji:
+        print(emoji * count)  # Print emoji `count` times for better visibility
+    else:
+        print("Received data without an emoji.")
+    return jsonify({"status": "received"}), 200
+
+
+def find_available_subscriber():
+    """
+    Finds a subscriber with available capacity.
+    """
+    for subscriber in SUBSCRIBERS:
+        try:
+            response = requests.get(subscriber["url"])
+            if response.status_code == 200:
+                available_slots = response.json().get("available_slots", 0)
+                if available_slots > 0:
+                    return subscriber["register_url"]
+        except Exception as e:
+            print(f"Error checking subscriber status: {e}")
+    return None
+
+
+def register_with_subscriber():
+    """
+    Registers the client with an available subscriber.
+    """
+    global current_subscriber
+    current_subscriber = find_available_subscriber()
+    if not current_subscriber:
+        print("No subscribers available. Exiting...")
+        exit(1)
+
+    try:
+        payload = {"client_url": CLIENT_URL}
+        response = requests.post(current_subscriber, json=payload)
+        if response.status_code in [200, 201]:
+            print("Registered successfully with subscriber:", response.json())
+        else:
+            print(f"Failed to register. Status code: {response.status_code}, Response: {response.text}")
+            exit(1)
+    except Exception as e:
+        print(f"Error while registering with subscriber: {e}")
+        exit(1)
+
+
+def listen_for_unsub():
+    """
+    Listens for the 'unsub' command to deregister the client.
+    """
+    global current_subscriber
+    while True:
+        command = input().strip().lower()
+        if command == "unsub" and current_subscriber:
+            try:
+                payload = {"client_url": CLIENT_URL}
+                requests.post(current_subscriber.replace("/register", "/deregister"), json=payload)
+                print("Unsubscribed successfully.")
+                exit(0)
+            except Exception as e:
+                print(f"Error while unsubscribing: {e}")
+                exit(1)
+
+
+def send_emojis():
+    """
+    Function to send emojis to the main app
+    """
+    print("Starting to send emojis...")
+    try:
+        for _ in range(100):  # Simulate sending 100 emoji events
+            payload = {
+                "user_id": f"user{random.randint(1, 100)}",
+                "emoji_type": random.choice(EMOJIS),
+                "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")  # UTC timestamp
+            }
+            response = requests.post(SEND_EMOJI_URL, json=payload)
+            if response.status_code == 200:
+                print(f"Emoji sent successfully: {payload}")
+            else:
+                print(f"Failed to send emoji: {response.status_code}, {response.text}")
+            time.sleep(0.1)  # 100 ms delay between requests
+    except Exception as e:
+        print(f"Error during emoji sending: {e}")
+    print("Finished sending emojis.")
+
+
+if __name__ == "__main__":
+    # Register the client with a subscriber
+    register_with_subscriber()
+
+    # Start the unsubscribe listener in a separate thread
+    threading.Thread(target=listen_for_unsub, daemon=True).start()
+
+    # Start the emoji sending function in a separate thread
+    threading.Thread(target=send_emojis, daemon=True).start()
+
+    # Start the Flask server
+    print(f"Listening for emojis on {CLIENT_URL}...")
+    app.run(host="0.0.0.0", port=PORT)
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/client_recieve.py
+---
+from flask import Flask, request, jsonify
+import requests
+import logging
+import os
+import threading
+
+app = Flask(__name__)
+
+SUBSCRIBERS = [
+    {"url": "http://localhost:7001/status", "register_url": "http://localhost:7001/register"},
+    {"url": "http://localhost:7011/status", "register_url": "http://localhost:7011/register"},
+    {"url": "http://localhost:7021/status", "register_url": "http://localhost:7021/register"},
+    {"url": "http://localhost:7002/status", "register_url": "http://localhost:7002/register"},
+    {"url": "http://localhost:7012/status", "register_url": "http://localhost:7012/register"},
+    {"url": "http://localhost:7022/status", "register_url": "http://localhost:7022/register"},
+]  # Add more subscribers as needed
+
+PORT = int(os.getenv("PORT", 8001))  # Client's port
+CLIENT_URL = f"http://localhost:{PORT}"  # Client URL
+current_subscriber = None
+
+# Suppress Flask logs
+log = logging.getLogger("werkzeug")
+log.setLevel(logging.ERROR)
+
+@app.route("/", methods=["POST"])
+def receive_emoji():
+    """
+    Endpoint to receive emoji data from the subscriber.
+    """
+    data = request.json
+    if not data:
+        return jsonify({"error": "Invalid data"}), 400
+
+    emoji = data.get("emoji")
+    count = data.get("count")
+    if emoji:
+        print(emoji * count)  # Print emoji `count` times for better visibility
+    else:
+        print("Received data without an emoji.")
+    return jsonify({"status": "received"}), 200
+
+def find_available_subscriber():
+    """
+    Finds a subscriber with available capacity.
+    """
+    for subscriber in SUBSCRIBERS:
+        try:
+            response = requests.get(subscriber["url"])
+            if response.status_code == 200:
+                available_slots = response.json().get("available_slots", 0)
+                if available_slots > 0:
+                    return subscriber["register_url"]
+        except Exception as e:
+            print(f"Error checking subscriber status: {e}")
+    return None
+
+def register_with_subscriber():
+    """
+    Registers the client with an available subscriber.
+    """
+    global current_subscriber
+    current_subscriber = find_available_subscriber()
+    if not current_subscriber:
+        print("No subscribers available. Exiting...")
+        exit(1)
+
+    try:
+        payload = {"client_url": CLIENT_URL}
+        response = requests.post(current_subscriber, json=payload)
+        if response.status_code in [200, 201]:
+            print("Registered successfully with subscriber:", response.json())
+        else:
+            print(f"Failed to register. Status code: {response.status_code}, Response: {response.text}")
+            exit(1)
+    except Exception as e:
+        print(f"Error while registering with subscriber: {e}")
+        exit(1)
+
+def listen_for_unsub():
+    """
+    Listens for the 'unsub' command to deregister the client.
+    """
+    global current_subscriber
+    while True:
+        command = input().strip().lower()
+        if command == "unsub" and current_subscriber:
+            try:
+                payload = {"client_url": CLIENT_URL}
+                requests.post(current_subscriber.replace("/register", "/deregister"), json=payload)
+                print("Unsubscribed successfully.")
+                exit(0)
+            except Exception as e:
+                print(f"Error while unsubscribing: {e}")
+                exit(1)
+
+if __name__ == "__main__":
+    # Register the client with a subscriber
+    register_with_subscriber()
+
+    # Start the unsubscribe listener in a separate thread
+    threading.Thread(target=listen_for_unsub, daemon=True).start()
+
+    # Start the Flask server
+    print(f"Listening for emojis on {CLIENT_URL}...")
+    app.run(host="0.0.0.0", port=PORT)
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/client_send.py
+---
+import requests
+import random
+from datetime import datetime
+import time
+
+# List of emojis to simulate
+EMOJIS = ["😊", "😂", "❤️", "🔥", "🎉"]
+
+# Endpoint for sending emojis
+SEND_EMOJI_URL = "http://localhost:5000/send-emoji"  # API for sending emojis
+
+# Function to send emojis to the main app
+def send_emojis():
+    print("Starting to send emojis...")
+    try:
+        for _ in range(100):  # Simulate sending 100 emoji events
+            payload = {
+                "user_id": f"user{random.randint(1, 100)}",
+                "emoji_type": random.choice(EMOJIS),
+                "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")  # UTC timestamp
+            }
+            response = requests.post(SEND_EMOJI_URL, json=payload)
+            if response.status_code == 200:
+                print(f"Emoji sent successfully: {payload}")
+            else:
+                print(f"Failed to send emoji: {response.status_code}, {response.text}")
+            time.sleep(00.1)  # 100 ms delay between requests
+    except Exception as e:
+        print(f"Error during emoji sending: {e}")
+    print("Finished sending emojis.")
+
+if __name__ == "__main__":
+    send_emojis()
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/cluster_publisher.py
+---
+import os
+from kafka import KafkaConsumer, KafkaProducer
+import json
+
+KAFKA_BROKER = "localhost:9092"
+MAIN_TOPIC = "main-pub-topic"
+
+# Use environment variable or argument to identify the cluster
+CLUSTER_TOPIC = os.getenv("CLUSTER_TOPIC", "cluster1-emoji-topic")
+
+consumer = KafkaConsumer(
+    MAIN_TOPIC,
+    bootstrap_servers=KAFKA_BROKER,
+    group_id=CLUSTER_TOPIC,  # Shared group ensures all clusters consume same data
+    auto_offset_reset="earliest"
+)
+
+producer = KafkaProducer(
+    bootstrap_servers=KAFKA_BROKER,
+    value_serializer=lambda v: json.dumps(v).encode('utf-8')
+)
+
+def distribute_data():
+    for message in consumer:
+        # Consume from main-pub-topic and forward to cluster-specific topic
+        data = json.loads(message.value.decode('utf-8'))
+        producer.send(CLUSTER_TOPIC, value=data)
+        producer.flush()
+        print(f"Forwarded data to {CLUSTER_TOPIC}: {data}")
+
+if __name__ == "__main__":
+    distribute_data()
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/create_topic.sh
+---
+#!/bin/bash
+
+# Kafka installation directory
+KAFKA_DIR="/usr/local/kafka"
+
+# Kafka broker details
+BROKER="localhost:9092"
+
+# Topic names
+TOPIC_NAME_1="emoji-topic"
+TOPIC_NAME_2="main-pub-topic"
+TOPIC_NAME_3="cluster1-emoji-topic"
+TOPIC_NAME_4="cluster2-emoji-topic"
+TOPIC_NAME_5="cluster3-emoji-topic"
+
+# Function to delete a Kafka topic
+delete_topic() {
+    echo "Clearing existing topic: $1"
+    $KAFKA_DIR/bin/kafka-topics.sh --delete --topic $1 --bootstrap-server $BROKER > /dev/null 2>&1
+    sleep 2  # Give Kafka time to process the deletion
+}
+
+# Function to create a Kafka topic
+create_topic() {
+    echo "Creating topic: $1"
+    $KAFKA_DIR/bin/kafka-topics.sh --create --topic $1 --bootstrap-server $BROKER --partitions 3 --replication-factor 1
+}
+
+# Delete existing topics
+delete_topic $TOPIC_NAME_1
+delete_topic $TOPIC_NAME_2
+delete_topic $TOPIC_NAME_3
+delete_topic $TOPIC_NAME_4
+delete_topic $TOPIC_NAME_5
+
+# Create the topics with replication-factor 1
+create_topic $TOPIC_NAME_1
+create_topic $TOPIC_NAME_2
+create_topic $TOPIC_NAME_3
+create_topic $TOPIC_NAME_4
+create_topic $TOPIC_NAME_5
+
+# List all Kafka topics
+$KAFKA_DIR/bin/kafka-topics.sh --list --bootstrap-server $BROKER
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/main_publisher.py
+---
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, from_json, count
+from pyspark.sql.types import StructType, StringType
+from kafka import KafkaProducer
+from tabulate import tabulate
+import math
+import json
+
+# Initialize SparkSession
+spark = SparkSession.builder \
+    .appName("EmojiProcessor") \
+    .master("local[*]") \
+    .config("spark.executor.memory", "8g") \
+    .config("spark.driver.memory", "4g") \
+    .config("spark.memory.fraction", "0.9") \
+    .config("spark.sql.shuffle.partitions", "200") \
+    .getOrCreate()
+
+spark.sparkContext.setLogLevel("ERROR")
+
+# Kafka Configuration
+KAFKA_BROKER = "localhost:9092"
+INPUT_TOPIC = "emoji-topic"
+OUTPUT_TOPIC = "main-pub-topic"
+CONSUMER_GROUP = "emoji-stream"
+COMPRESSION = 1000
+
+# Define Schema for Parsing
+schema = StructType() \
+    .add("user_id", StringType()) \
+    .add("emoji", StringType()) \
+    .add("timestamp", StringType())
+
+# Initialize Kafka Producer
+producer = KafkaProducer(
+    bootstrap_servers=KAFKA_BROKER,
+    value_serializer=lambda v: json.dumps(v).encode('utf-8')
+)
+
+# Read Stream from Kafka
+raw_stream = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", KAFKA_BROKER) \
+    .option("subscribe", INPUT_TOPIC) \
+    .option("kafka.group.id", CONSUMER_GROUP) \
+    .option("maxOffsetsPerTrigger", 2000) \
+    .load()
+
+# Parse Kafka Messages
+parsed_stream = raw_stream.selectExpr("CAST(value AS STRING)") \
+    .select(from_json(col("value"), schema).alias("data")) \
+    .select("data.*")
+
+# Process Micro-Batches
+def process_batch(df, batch_id):
+    if not df.rdd.isEmpty():
+        # Aggregate Emoji Counts
+        emoji_counts = df.groupBy("emoji").agg(count("*").alias("count"))
+        results = emoji_counts.collect()
+        
+        if results:
+            # Log Results Locally
+            headers = ["Emoji", "Count"]
+            table = tabulate(results, headers=headers, tablefmt="grid")
+            print(f"Processing batch {batch_id}")
+            print(table)
+            
+            # Send Aggregated Data to Kafka
+            for row in results:
+                data = {"emoji": row["emoji"], "count": math.ceil(row["count"] / COMPRESSION)}
+                print(f"Sending to main-pub-topic: {data}")
+                producer.send(OUTPUT_TOPIC, value=data)
+            producer.flush()
+
+# Write Stream with Processing
+query = parsed_stream.writeStream \
+    .foreachBatch(process_batch) \
+    .outputMode("update") \
+    .trigger(processingTime="2 seconds") \
+    .start()
+
+query.awaitTermination()
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/README.md
+---
+# RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture
+
+## Team Members
+* PES1UG22CS189 - Dinesh Kumar L C - [dineshhdini](https://github.com/dineshhdini)
+* PES1UG22CS253 - Jayanth Ramesh - [Matr1XxxX](https://github.com/Matr1XxxX)
+* PES1UG22CS275 - Karan Prasad Hathwar - [musashi-13](https://github.com/muasashi-13)
+* PES1UG22CS279 - Kaushik Bhat - [kaushik-bhat](https://github.com/kaushik-bhat)
+
+## Problem statement
+
+> The project's goal is to design and implement a scalable system that enhances the viewer experience on platforms like Hotstar by capturing and processing billions of user-generated emojis in real time during live sporting events. This will involve creating a horizontally scalable architecture using frameworks such as Kafka for data streaming and Spark for real-time data processing. The system will enable high concurrency and low latency, ensuring user interactions are seamless.
+
+## How to run:
+
+* `./start.sh`
+  * _starts kafka and zookeeper. change the directory variable_
+* `./topic.sh`
+  * _creates or replace all the needed topics_
+* `python3 app.py`
+  * _listens to /send-emoji_
+* `spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.1.2 main_publisher.py`
+  * _processes data. resets every batch. batch = 2 seconds. aggregates every 1000 emojis. sends emojis to main-pub-topic._
+* `python3 cluster_publisher.py CLUSTER-TOPIC=cluster1-emoji-topic `
+  * _reads from main-pub-topic. there are 3 clusters each with its own topic as clusterx-pub-topic. each cluster has 2 subscribers that read from the respective topic_
+* `CLUSTER_TOPIC=clusterx-emoji-topic python3 subscriber1.py` and `CLUSTER_TOPIC=clusterx-emoji-topic python3 subscriber2.py`
+  * _reads from the cluster topic specified in command (x can be 1, 2, or 3) and gets ports assigned based on it. each subscriber has 3 functions, notify-client to send emoji, register to register the client and deregister to do the opposite._
+* `PORT=8001 python3 client.py`
+  * _sends emojis to app.py that is listening to /send-emoji and receives emojis from the subscriber it is registered to. registration happens via polling since each subscriber can have only 2 clients. prints recieved emojis as a stream_
+
+## Emoji Processing System - Project Checklist
+
+#### **API Endpoint Setup**
+- [x] Implemented a Flask (or Express.js) HTTP endpoint to receive POST requests with emoji data.
+- [x] Data sent in the request includes: User ID, Emoji type, and Timestamp.
+- [x] Asynchronously writes the data to the Kafka producer.
+  
+#### **Kafka Producer**
+- [x] Set up Kafka producer to asynchronously send emoji data to the Kafka broker.
+- [x] Configured the producer to flush messages every 500 milliseconds.
+
+#### **Spark Streaming Job**
+- [x] Created a Spark Streaming job to consume data from Kafka.
+- [x] Processed emoji data in micro-batches with a 2-second interval.
+- [x] Aggregated emoji data, reducing 1000+ emojis of the same type to 1 emoji.
+
+#### **Pub-Sub Architecture**
+- [x] Set up the main publisher to send processed emoji data to cluster publishers.
+- [x] Established at least 3 clusters with cluster publishers and 3 or more subscribers per cluster.
+- [x] Ensured real-time delivery of processed data to all subscribers.
+- [x] Implemented client registration API to allow clients to join or leave without disrupting the workflow.
+  
+#### **Client Interaction**
+- [x] Allowed clients to register and receive real-time emoji updates.
+- [x] Clients who send emoji data also receive the aggregated results in real-time.
+
+#### **Demo**
+- [x] Simulated multiple clients sending emoji data concurrently.
+- [x] Demonstrated Kafka producer writing data asynchronously and Spark engine processing it.
+- [x] Showed a smooth registration and deregistration process for clients during live streaming.
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/start_kafka.sh
+---
+#!/bin/bash
+KAFKA_DIR="/usr/local/kafka"
+
+ZOOKEEPER_LOG="$KAFKA_DIR/logs/zookeeper.log"
+KAFKA_LOG="$KAFKA_DIR/logs/kafka.log"
+
+start_zookeeper() {
+    echo "Starting ZooKeeper..."
+    nohup $KAFKA_DIR/bin/zookeeper-server-start.sh $KAFKA_DIR/config/zookeeper.properties > $ZOOKEEPER_LOG 2>&1 &
+    sleep 5
+    echo "ZooKeeper started."
+}
+
+# Function to start Kafka
+start_kafka() {
+    echo "Starting Kafka..."
+    nohup $KAFKA_DIR/bin/kafka-server-start.sh $KAFKA_DIR/config/server.properties > $KAFKA_LOG 2>&1 &
+    sleep 5
+    echo "Kafka started."
+}
+
+start_zookeeper
+start_kafka
+
+echo "ZooKeeper and Kafka have been started successfully!"
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/subscriber1.py
+---
+from flask import Flask, jsonify, request
+from kafka import KafkaConsumer
+import json
+import threading
+import requests
+import os
+
+app = Flask(__name__)
+
+KAFKA_BROKER = "localhost:9092"
+CLUSTER_TOPIC = os.getenv("CLUSTER_TOPIC", "cluster1-emoji-topic")
+if CLUSTER_TOPIC == 'cluster1-emoji-topic':
+    PORT=7001
+if CLUSTER_TOPIC == 'cluster2-emoji-topic':
+    PORT=7011
+if CLUSTER_TOPIC == 'cluster3-emoji-topic':
+    PORT=7021
+MAX_CLIENTS = 2
+# List to store registered client endpoints
+registered_clients = []
+
+# Kafka Consumer Thread
+def kafka_consumer_thread():
+    consumer = KafkaConsumer(
+        CLUSTER_TOPIC,
+        bootstrap_servers=KAFKA_BROKER,
+        auto_offset_reset='latest',
+        enable_auto_commit=True,
+        value_deserializer=lambda x: json.loads(x.decode('utf-8'))
+    )
+    for message in consumer:
+        data = message.value
+        print(f"New message received: {data}")
+        notify_clients(data)
+
+# Function to notify all registered clients
+def notify_clients(data):
+    global registered_clients
+    for client_url in registered_clients:
+        try:
+            response = requests.post(client_url, json=data)
+            if response.status_code == 200:
+                print(f"Data sent to {client_url}: {data}")
+            else:
+                print(f"Failed to send data to {client_url}. Status: {response.status_code}")
+        except Exception as e:
+            print(f"Error sending data to {client_url}: {e}")
+
+@app.route('/register', methods=['POST'])
+def register_client():
+    global registered_clients
+    data = request.json
+    client_url = data.get("client_url")
+    if not client_url:
+        return jsonify({"error": "client_url required"}), 400
+
+    if client_url not in registered_clients:
+        registered_clients.append(client_url)
+        print("A new client has subscribed. Client URL:", client_url)
+        return jsonify({"status": "registered", "client_url": client_url}), 200
+    else:
+        return jsonify({"status": "already_registered", "client_url": client_url}), 200
+
+@app.route('/deregister', methods=['POST'])
+def deregister_client():
+    global registered_clients
+    data = request.json
+    client_url = data.get("client_url")
+    if not client_url:
+        return jsonify({"error": "client_url required"}), 400
+
+    if client_url in registered_clients:
+        registered_clients.remove(client_url)
+        print("A client has unsubscribed. Client URL:", client_url)
+        return jsonify({"status": "deregistered", "client_url": client_url}), 200
+    else:
+        return jsonify({"status": "not_found", "client_url": client_url}), 404
+
+@app.route("/status", methods=["GET"])
+def status():
+    """
+    Endpoint to provide subscriber capacity status.
+    """
+    return jsonify({"available_slots": MAX_CLIENTS - len(registered_clients)})
+
+if __name__ == "__main__":
+    # Start the Kafka consumer in a separate thread
+    threading.Thread(target=kafka_consumer_thread, daemon=True).start()
+    # Start the Flask server
+    app.run(host="0.0.0.0", port=PORT)
+
+
+### File: C:/Users/Hp/Documents/RR-Team-5-emostream-concurrent-emoji-broadcast-over-event-driven-architecture-main/subscriber2.py
+---
+from flask import Flask, jsonify, request
+from kafka import KafkaConsumer
+import json
+import threading
+import requests
+import os
+
+app = Flask(__name__)
+
+KAFKA_BROKER = "localhost:9092"
+CLUSTER_TOPIC = os.getenv("CLUSTER_TOPIC", "cluster1-emoji-topic")
+if CLUSTER_TOPIC == 'cluster1-emoji-topic':
+    PORT=7002
+if CLUSTER_TOPIC == 'cluster2-emoji-topic':
+    PORT=7012
+if CLUSTER_TOPIC == 'cluster3-emoji-topic':
+    PORT=7022
+MAX_CLIENTS = 2
+# List to store registered client endpoints
+registered_clients = []
+
+# Kafka Consumer Thread
+def kafka_consumer_thread():
+    consumer = KafkaConsumer(
+        CLUSTER_TOPIC,
+        bootstrap_servers=KAFKA_BROKER,
+        auto_offset_reset='latest',
+        enable_auto_commit=True,
+        value_deserializer=lambda x: json.loads(x.decode('utf-8'))
+    )
+    for message in consumer:
+        data = message.value
+        print(f"New message received: {data}")
+        notify_clients(data)
+
+# Function to notify all registered clients
+def notify_clients(data):
+    global registered_clients
+    for client_url in registered_clients:
+        try:
+            response = requests.post(client_url, json=data)
+            if response.status_code == 200:
+                print(f"Data sent to {client_url}: {data}")
+            else:
+                print(f"Failed to send data to {client_url}. Status: {response.status_code}")
+        except Exception as e:
+            print(f"Error sending data to {client_url}: {e}")
+
+@app.route('/register', methods=['POST'])
+def register_client():
+    global registered_clients
+    data = request.json
+    client_url = data.get("client_url")
+    if not client_url:
+        return jsonify({"error": "client_url required"}), 400
+
+    if client_url not in registered_clients:
+        registered_clients.append(client_url)
+        print("A new client has subscribed. Client URL:", client_url)
+        return jsonify({"status": "registered", "client_url": client_url}), 200
+    else:
+        return jsonify({"status": "already_registered", "client_url": client_url}), 200
+
+@app.route('/deregister', methods=['POST'])
+def deregister_client():
+    global registered_clients
+    data = request.json
+    client_url = data.get("client_url")
+    if not client_url:
+        return jsonify({"error": "client_url required"}), 400
+
+    if client_url in registered_clients:
+        registered_clients.remove(client_url)
+        print("A client has unsubscribed. Client URL:", client_url)
+        return jsonify({"status": "deregistered", "client_url": client_url}), 200
+    else:
+        return jsonify({"status": "not_found", "client_url": client_url}), 404
+
+@app.route("/status", methods=["GET"])
+def status():
+    """
+    Endpoint to provide subscriber capacity status.
+    """
+    return jsonify({"available_slots": MAX_CLIENTS - len(registered_clients)})
+
+if __name__ == "__main__":
+    # Start the Kafka consumer in a separate thread
+    threading.Thread(target=kafka_consumer_thread, daemon=True).start()
+    # Start the Flask server
+    app.run(host="0.0.0.0", port=PORT)
+
